@@ -1,0 +1,11 @@
+﻿.venv/
+__pycache__/
+*.pyc
+.env
+data/raw/
+models/*.pt
+models/*.onnx
+mlruns/
+runs/
+*.mp4
+.ipynb_checkpoints/
