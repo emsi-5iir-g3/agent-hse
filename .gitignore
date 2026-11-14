@@ -9,3 +9,4 @@ mlruns/
 runs/
 *.mp4
 .ipynb_checkpoints/
+*.pt
