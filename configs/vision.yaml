@@ -15,3 +15,22 @@ default_conf: 0.25
 class_conf:
   no_helmet: 0.24
   no_vest: 0.15
+
+# Identifiant de la caméra (repris dans chaque événement)
+camera_id: cam-01
+
+# Confirmation temporelle (brique 2b) : une violation devient un événement si elle est
+# vue sur >= min_ratio des images des window_s dernières secondes, et depuis >= min_ratio*window_s s
+confirmation:
+  window_s: 1.0
+  min_ratio: 0.6
+  cooldown_s: 30     # pas de nouvelle alerte pour la même personne pendant 30 s
+  dedup_iou: 0.3     # recouvrement minimal pour reconnaître la même personne après un changement d'ID
+
+# Gravité par classe de violation
+severity:
+  no_helmet: haute
+  no_vest: moyenne
+  no_goggle: moyenne
+  no_gloves: faible
+  no_boots: faible

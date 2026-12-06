@@ -1,13 +1,16 @@
-"""Service vision — brique 2a : détection + suivi + seuils par classe.
+"""Service vision — briques 2a et 2b : détection, suivi, seuils par classe,
+confirmation temporelle et événements JSON.
 
 Usage :
     python services/vision/detector.py <video> [--config configs/vision.yaml] [--save] [--show]
 
+    Les événements confirmés sont écrits dans runs/vision/<nom>_events.jsonl (une ligne JSON
+    par événement) et affichés dans la console.
     --save : écrit la vidéo annotée dans runs/vision/<nom>_annotated.mp4 (ignoré par Git)
     --show : affiche la vidéo annotée dans une fenêtre (touche q pour quitter)
 
-Les briques suivantes (confirmation temporelle, zones interdites, proximité,
-floutage, événements JSON) s'appuieront sur `Detection` et `filter_detections`.
+Les briques suivantes (zones interdites, proximité, floutage) s'appuieront sur
+`Detection`, `filter_detections` et `events.ViolationConfirmer`.
 """
 import argparse
 import sys
@@ -91,12 +94,21 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
     """Traite une vidéo image par image et renvoie des statistiques simples."""
     import cv2
 
+    from events import ViolationConfirmer
+
     model = load_model(cfg["model_uri"])
     class_conf, default_conf = cfg.get("class_conf", {}), cfg.get("default_conf", 0.25)
+    confirmer = ViolationConfirmer(**cfg.get("confirmation", {}), severity=cfg.get("severity"),
+                                   camera_id=cfg.get("camera_id", "cam-01"))
+    fps = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FPS) or 25
 
     writer = None
-    out_path = ROOT / "runs" / "vision" / f"{Path(video).stem}_annotated.mp4"
-    n_frames, per_class, violation_tracks = 0, Counter(), set()
+    out_dir = ROOT / "runs" / "vision"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{Path(video).stem}_annotated.mp4"
+    events_path = out_dir / f"{Path(video).stem}_events.jsonl"
+    events_file = open(events_path, "w", encoding="utf-8")
+    n_frames, per_class, violation_tracks, n_events = 0, Counter(), set(), Counter()
     t0 = time.perf_counter()
 
     # stream=True : un générateur, la vidéo n'est jamais chargée entièrement en mémoire
@@ -105,6 +117,12 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
                               conf=min_conf(cfg), imgsz=cfg.get("imgsz", 640),
                               device=cfg.get("device", 0), verbose=False):
         dets = filter_detections(to_detections(result), class_conf, default_conf)
+        # instant de l'image dans la vidéo (en direct, on utiliserait l'horloge)
+        for ev in confirmer.update(n_frames / fps, dets):
+            events_file.write(ev.to_json() + "\n")
+            n_events[ev.cls] += 1
+            print(f"[ALERTE] t={ev.video_time_s:>6.2f}s  {ev.cls:<10} gravité={ev.severity:<8} "
+                  f"id={ev.track_id}  conf={ev.conf}")
         n_frames += 1
         per_class.update(d.cls for d in dets)
         violation_tracks.update((d.cls, d.track_id) for d in dets
@@ -114,9 +132,7 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
             frame = draw(result.orig_img.copy(), dets)
             if save:
                 if writer is None:
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
                     h, w = frame.shape[:2]
-                    fps = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FPS) or 25
                     writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
                 writer.write(frame)
             if show:
@@ -125,6 +141,7 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
                     break
 
     elapsed = time.perf_counter() - t0
+    events_file.close()
     if writer is not None:
         writer.release()
     if show:
@@ -135,6 +152,8 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
         "fps": n_frames / elapsed if elapsed else 0.0,
         "detections_par_classe": dict(per_class.most_common()),
         "violations_suivies": dict(Counter(cls for cls, _ in violation_tracks)),
+        "evenements": dict(n_events),
+        "fichier_evenements": str(events_path),
         "sortie": str(out_path) if save else None,
     }
 
