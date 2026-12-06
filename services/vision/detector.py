@@ -12,8 +12,8 @@ Usage :
 Brique 2c : chaque événement reçoit une capture aux têtes pixelisées
 (runs/vision/snapshots/<event_id>.jpg) ; la vidéo annotée est elle aussi floutée.
 
-Les briques suivantes (zones interdites, proximité) s'appuieront sur
-`Detection`, `filter_detections` et `events.ViolationConfirmer`.
+Brique 2d : intrusions en zone interdite (configs/zones.json) et proximité
+piéton-chariot (rules.py), confirmées comme les violations d'EPI.
 """
 import argparse
 import sys
@@ -25,16 +25,19 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]   # racine du projet agent-hse
-VIOLATIONS = {"no_helmet", "no_vest", "no_gloves", "no_boots", "no_goggle"}
+PPE_VIOLATIONS = {"no_helmet", "no_vest", "no_gloves", "no_boots", "no_goggle"}
+RULE_VIOLATIONS = {"zone_intrusion", "forklift_proximity"}   # produites par rules.py
+VIOLATIONS = PPE_VIOLATIONS | RULE_VIOLATIONS
 
 
 @dataclass
 class Detection:
-    """Une détection sur une image, après suivi."""
+    """Une détection sur une image, après suivi (ou une violation produite par une règle)."""
     track_id: int | None       # identifiant ByteTrack (None si l'objet n'est pas encore suivi)
     cls: str                   # nom de la classe (ex. "no_helmet")
     conf: float                # score de confiance
     xyxy: tuple[float, float, float, float]   # boîte en pixels (x1, y1, x2, y2)
+    meta: dict | None = None   # informations propres aux règles (nom de zone, distance...)
 
     @property
     def is_violation(self) -> bool:
@@ -96,9 +99,15 @@ def draw(frame, dets: list[Detection]):
 def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) -> dict:
     """Traite une vidéo image par image et renvoie des statistiques simples."""
     import cv2
+    import numpy as np
 
     from events import ViolationConfirmer
     from privacy import anonymize, save_snapshot
+    from rules import forklift_proximity, load_zones, zone_intrusions
+
+    zones = load_zones(ROOT / cfg.get("zones_file", "configs/zones.json"),
+                       cfg.get("camera_id", "cam-01"))
+    prox_cfg = cfg.get("proximity", {})
 
     model = load_model(cfg["model_uri"])
     class_conf, default_conf = cfg.get("class_conf", {}), cfg.get("default_conf", 0.25)
@@ -122,8 +131,11 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
                               device=cfg.get("device", 0), verbose=False):
         raw = to_detections(result)                 # toutes les détections (>= seuil minimal)
         dets = filter_detections(raw, class_conf, default_conf)
+        # règles spatiales : violations virtuelles, confirmées comme les EPI
+        shape = result.orig_img.shape
+        rule_hits = zone_intrusions(dets, zones, shape) + forklift_proximity(dets, shape, **prox_cfg)
         # instant de l'image dans la vidéo (en direct, on utiliserait l'horloge)
-        for ev in confirmer.update(n_frames / fps, dets):
+        for ev in confirmer.update(n_frames / fps, dets + rule_hits):
             # vie privée : on floute à partir de TOUTES les détections (mieux vaut trop flouter)
             ev.snapshot = save_snapshot(result.orig_img, raw, ev, out_dir / "snapshots")
             events_file.write(ev.to_json() + "\n")
@@ -131,12 +143,16 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
             print(f"[ALERTE] t={ev.video_time_s:>6.2f}s  {ev.cls:<10} gravité={ev.severity:<8} "
                   f"id={ev.track_id}  conf={ev.conf}")
         n_frames += 1
-        per_class.update(d.cls for d in dets)
-        violation_tracks.update((d.cls, d.track_id) for d in dets
+        per_class.update(d.cls for d in dets + rule_hits)
+        violation_tracks.update((d.cls, d.track_id) for d in dets + rule_hits
                                 if d.is_violation and d.track_id is not None)
 
         if save or show:
-            frame = draw(anonymize(result.orig_img, raw), dets)   # vidéo annotée floutée
+            frame = draw(anonymize(result.orig_img, raw), dets + rule_hits)   # vidéo annotée floutée
+            for z in zones:                                 # zones interdites en orange
+                pts = [(int(x * shape[1]), int(y * shape[0])) for x, y in z.polygon.exterior.coords]
+                cv2.polylines(frame, [np.array(pts, dtype=np.int32)], True, (0, 140, 255),
+                              max(2, shape[1] // 640))
             if save:
                 if writer is None:
                     h, w = frame.shape[:2]

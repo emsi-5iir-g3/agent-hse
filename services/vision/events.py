@@ -23,7 +23,12 @@ DEFAULT_SEVERITY = {
     "no_goggle": "moyenne",
     "no_gloves": "faible",
     "no_boots": "faible",
+    "forklift_proximity": "haute",
+    "zone_intrusion": "haute",      # remplacée par la gravité de la zone si elle est définie
 }
+
+# Type d'événement selon la classe (les classes EPI donnent "ppe_violation")
+EVENT_TYPES = {"zone_intrusion": "zone_intrusion", "forklift_proximity": "forklift_proximity"}
 
 
 def iou(a, b) -> float:
@@ -38,7 +43,7 @@ def iou(a, b) -> float:
 @dataclass
 class Event:
     """Événement de sécurité confirmé, sérialisable en JSON."""
-    type: str                  # "ppe_violation"
+    type: str                  # "ppe_violation", "zone_intrusion" ou "forklift_proximity"
     cls: str                   # classe de violation
     severity: str              # haute / moyenne / faible
     track_id: int
@@ -48,6 +53,7 @@ class Event:
     conf: float                # confiance moyenne sur la fenêtre
     bbox: list[float]          # dernière boîte (x1, y1, x2, y2) en pixels
     snapshot: str | None = None   # capture floutée (brique 2c)
+    details: dict | None = None   # infos de la règle : nom de zone, distance... (brique 2d)
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def to_json(self) -> str:
@@ -88,7 +94,7 @@ class ViolationConfirmer:
             if key in self.alerted:                        # objet déjà alerté : on suit sa position
                 self.alerted[key] = (d.xyxy, t)
                 continue
-            self.hits.setdefault(key, deque()).append((t, d.conf, d.xyxy))
+            self.hits.setdefault(key, deque()).append((t, d.conf, d.xyxy, d.meta))
 
         # 3. Confirmation
         events = []
@@ -105,18 +111,21 @@ class ViolationConfirmer:
                     or q[-1][0] - q[0][0] < self.min_ratio * self.window_s):
                 continue
             cls, tid = key
-            box = q[-1][2]
+            box, meta = q[-1][2], q[-1][3]
             duplicate = self._is_duplicate(cls, box, t)
             self.alerted[key] = (box, t)                   # confirmé : plus jamais réalerté
             del self.hits[key]
             if duplicate:
                 continue
+            details = {k: v for k, v in (meta or {}).items() if k != "severity"} or None
             events.append(Event(
-                type="ppe_violation", cls=cls, severity=self.severity.get(cls, "faible"),
+                type=EVENT_TYPES.get(cls, "ppe_violation"), cls=cls,
+                severity=(meta or {}).get("severity") or self.severity.get(cls, "faible"),
                 track_id=tid, camera_id=self.camera_id, video_time_s=round(t, 2),
                 timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                conf=round(sum(c for _, c, _ in q) / len(q), 3),
+                conf=round(sum(h[1] for h in q) / len(q), 3),
                 bbox=[round(v, 1) for v in box],
+                details=details,
             ))
 
         # 4. Oubli des alertes trop anciennes

@@ -27,6 +27,17 @@ confirmation:
   cooldown_s: 30     # pas de nouvelle alerte pour la même personne pendant 30 s
   dedup_iou: 0.3     # recouvrement minimal pour reconnaître la même personne après un changement d'ID
 
+# Zones interdites (brique 2d) : polygones relatifs par caméra
+zones_file: configs/zones.json
+
+# Proximité piéton-chariot (brique 2d)
+proximity:
+  # distance pieds -> base du chariot, en hauteurs de personne (1,5 ~ 2,5 m pour 1,70 m).
+  # 0,5 (~85 cm) manquait un piéton guidant les fourches (vidéo 13762706) : la boîte
+  # détectée du chariot n'inclut pas les fourches, et les consignes HSE visent 2 à 3 m.
+  max_dist: 1.5
+  driver_overlap: 0.6  # personne à >= 60 % dans la boîte du chariot = conducteur, ignoré
+
 # Gravité par classe de violation
 severity:
   no_helmet: haute
@@ -34,3 +45,5 @@ severity:
   no_goggle: moyenne
   no_gloves: faible
   no_boots: faible
+  forklift_proximity: haute
+  zone_intrusion: haute   # la gravité définie dans zones.json est prioritaire

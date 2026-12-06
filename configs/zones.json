@@ -1,0 +1,10 @@
+{
+  "_comment": "Zones interdites par caméra. Polygones en coordonnées relatives (0..1) : x = part de la largeur, y = part de la hauteur, origine en haut à gauche. Une personne est en intrusion si ses pieds (bas de sa boîte) sont dans le polygone. Zone d'exemple, à redessiner pour chaque caméra réelle.",
+  "cam-01": [
+    {
+      "name": "zone_chargement",
+      "polygon": [[0.70, 0.50], [1.00, 0.50], [1.00, 1.00], [0.70, 1.00]],
+      "severity": "haute"
+    }
+  ]
+}
