@@ -9,7 +9,10 @@ Usage :
     --save : écrit la vidéo annotée dans runs/vision/<nom>_annotated.mp4 (ignoré par Git)
     --show : affiche la vidéo annotée dans une fenêtre (touche q pour quitter)
 
-Les briques suivantes (zones interdites, proximité, floutage) s'appuieront sur
+Brique 2c : chaque événement reçoit une capture aux têtes pixelisées
+(runs/vision/snapshots/<event_id>.jpg) ; la vidéo annotée est elle aussi floutée.
+
+Les briques suivantes (zones interdites, proximité) s'appuieront sur
 `Detection`, `filter_detections` et `events.ViolationConfirmer`.
 """
 import argparse
@@ -95,6 +98,7 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
     import cv2
 
     from events import ViolationConfirmer
+    from privacy import anonymize, save_snapshot
 
     model = load_model(cfg["model_uri"])
     class_conf, default_conf = cfg.get("class_conf", {}), cfg.get("default_conf", 0.25)
@@ -116,9 +120,12 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
                               tracker=cfg.get("tracker", "bytetrack.yaml"),
                               conf=min_conf(cfg), imgsz=cfg.get("imgsz", 640),
                               device=cfg.get("device", 0), verbose=False):
-        dets = filter_detections(to_detections(result), class_conf, default_conf)
+        raw = to_detections(result)                 # toutes les détections (>= seuil minimal)
+        dets = filter_detections(raw, class_conf, default_conf)
         # instant de l'image dans la vidéo (en direct, on utiliserait l'horloge)
         for ev in confirmer.update(n_frames / fps, dets):
+            # vie privée : on floute à partir de TOUTES les détections (mieux vaut trop flouter)
+            ev.snapshot = save_snapshot(result.orig_img, raw, ev, out_dir / "snapshots")
             events_file.write(ev.to_json() + "\n")
             n_events[ev.cls] += 1
             print(f"[ALERTE] t={ev.video_time_s:>6.2f}s  {ev.cls:<10} gravité={ev.severity:<8} "
@@ -129,7 +136,7 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
                                 if d.is_violation and d.track_id is not None)
 
         if save or show:
-            frame = draw(result.orig_img.copy(), dets)
+            frame = draw(anonymize(result.orig_img, raw), dets)   # vidéo annotée floutée
             if save:
                 if writer is None:
                     h, w = frame.shape[:2]
