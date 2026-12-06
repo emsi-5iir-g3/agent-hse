@@ -1,0 +1,17 @@
+# Configuration du service vision (étape 2)
+
+# Modèle : URI du Model Registry MLflow ou chemin local vers un .pt
+model_uri: "models:/ppe-detector@production"
+
+# Inférence
+imgsz: 640
+device: 0                 # GPU 0 ; mettre "cpu" sans GPU
+tracker: bytetrack.yaml   # suivi d'objets fourni par Ultralytics
+
+# Seuils de confiance par classe.
+# Les violations ont un seuil plus bas pour augmenter le rappel ; valeurs de départ
+# = seuil donnant le meilleur rappel à précision >= 0,80 sur la validation (YOLOv8n).
+default_conf: 0.25
+class_conf:
+  no_helmet: 0.24
+  no_vest: 0.15
