@@ -7,6 +7,11 @@ model_uri: "models:/ppe-detector@production"
 imgsz: 640
 device: 0                 # GPU 0 ; mettre "cpu" sans GPU
 tracker: bytetrack.yaml   # suivi d'objets fourni par Ultralytics
+# Mémoire du suivi : durée pendant laquelle un objet perdu (masqué) garde son ID.
+# Ultralytics l'exprime en images (30 par défaut = 0,5 s à 60 img/s, 1 s à 30 img/s) ;
+# on la fixe en secondes, convertie selon la vidéo. Mesure sur 13762706 :
+# ID de personnes 45 (0,5 s) -> 36 (1 s) -> 31 (2 s) -> 30 (3 s).
+tracker_buffer_s: 2.0
 
 # Seuils de confiance par classe.
 # Les violations ont un seuil plus bas pour augmenter le rappel ; valeurs de départ

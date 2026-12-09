@@ -7,8 +7,10 @@ Principe :
     `min_ratio * window_s` secondes (filtre les détections isolées) ;
   - un seul événement par objet suivi ;
   - déduplication : si ByteTrack change d'identifiant pour la même personne, la
-    nouvelle boîte recouvre (IoU >= `dedup_iou`) celle d'une alerte de même classe
-    vue il y a moins de `cooldown_s` secondes -> pas de nouvel événement.
+    nouvelle boîte est au même endroit (IoU >= `dedup_iou`, ou centre de l'une dans
+    l'autre) qu'une alerte de même classe vue il y a moins de `cooldown_s` secondes
+    -> pas de nouvel événement ; le nouvel ID hérite de l'alerte, dont la position
+    est mise à jour à chaque image (l'alerte suit la personne qui se déplace).
 """
 import json
 import uuid
@@ -38,6 +40,12 @@ def iou(a, b) -> float:
     inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / union if union > 0 else 0.0
+
+
+def center_in(a, b) -> bool:
+    """Vrai si le centre de la boîte `a` est dans la boîte `b`."""
+    cx, cy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
+    return b[0] <= cx <= b[2] and b[1] <= cy <= b[3]
 
 
 @dataclass
@@ -74,10 +82,21 @@ class ViolationConfirmer:
         self.hits: dict[tuple, deque] = {}                 # (cls, id) -> deque[(t, conf, box)]
         self.alerted: dict[tuple, tuple] = {}              # (cls, id) -> (dernière boîte, dernier instant)
 
+    def _same_place(self, a, b) -> bool:
+        """Même personne probable : boîtes qui se recouvrent, ou centre de l'une dans l'autre
+        (cas d'une petite boîte de tête comparée à la grande boîte de la personne)."""
+        return iou(a, b) >= self.dedup_iou or center_in(a, b) or center_in(b, a)
+
+    def _find_alerted(self, cls: str, box, t: float):
+        """Clé d'une alerte récente de même classe au même endroit, ou None."""
+        for (c, k), (last, seen) in self.alerted.items():
+            if c == cls and t - seen <= self.cooldown_s and self._same_place(box, last):
+                return (c, k)
+        return None
+
     def _is_duplicate(self, cls: str, box, t: float) -> bool:
-        """Vrai si la boîte recouvre une alerte récente de même classe (changement d'ID)."""
-        return any(c == cls and t - seen <= self.cooldown_s and iou(box, last) >= self.dedup_iou
-                   for (c, _), (last, seen) in self.alerted.items())
+        """Vrai si la boîte correspond à une alerte récente de même classe (changement d'ID)."""
+        return self._find_alerted(cls, box, t) is not None
 
     def update(self, t: float, dets) -> list[Event]:
         """Traite les détections de l'image à l'instant `t` (secondes) ; renvoie les nouveaux événements."""
@@ -93,6 +112,12 @@ class ViolationConfirmer:
             key = (d.cls, d.track_id)
             if key in self.alerted:                        # objet déjà alerté : on suit sa position
                 self.alerted[key] = (d.xyxy, t)
+                continue
+            # nouvel ID au même endroit qu'une alerte en cours : même personne (changement
+            # d'ID). Il hérite de l'alerte, qui suit ainsi la personne quand elle se déplace.
+            if (match := self._find_alerted(d.cls, d.xyxy, t)) is not None:
+                self.alerted[key] = self.alerted[match] = (d.xyxy, t)
+                self.hits.pop(key, None)
                 continue
             self.hits.setdefault(key, deque()).append((t, d.conf, d.xyxy, d.meta))
 

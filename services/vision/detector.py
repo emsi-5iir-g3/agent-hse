@@ -68,6 +68,26 @@ def filter_detections(dets: list[Detection], class_conf: dict[str, float],
 WORN_BY_ONE = {"no_helmet": "helmet", "no_vest": "vest", "no_goggle": "goggles"}
 
 
+def resolve_conflicts(dets: list[Detection], iou_thr: float = 0.5) -> list[Detection]:
+    """Résout les détections contradictoires sur un même objet (brique 2e).
+
+    Le modèle détecte parfois au même endroit `helmet` ET `no_helmet` (cas réel :
+    conducteur de 13762706, couvre-chef ambigu, helmet 0,45 / no_helmet 0,33).
+    Pour chaque paire violation / équipement unique (WORN_BY_ONE) avec IoU >= `iou_thr`,
+    on garde la détection la plus confiante et on écarte l'autre.
+    """
+    from events import iou
+    dropped = set()
+    for i, v in enumerate(dets):
+        positive = WORN_BY_ONE.get(v.cls)
+        if positive is None:
+            continue
+        for j, p in enumerate(dets):
+            if p.cls == positive and iou(v.xyxy, p.xyxy) >= iou_thr:
+                dropped.add(i if p.conf >= v.conf else j)
+    return [d for k, d in enumerate(dets) if k not in dropped]
+
+
 def containment(inner, outer) -> float:
     """Part de la boîte `inner` contenue dans la boîte `outer` (0 à 1)."""
     x1, y1, x2, y2 = inner
@@ -83,35 +103,67 @@ def attach_to_person(dets: list[Detection], min_containment: float = 0.5) -> lis
     ByteTrack ; le suivi des boîtes `Person` est bien plus stable. La violation prend
     donc l'identifiant et la boîte de la personne qui contient au moins
     `min_containment` de sa surface (la plus petite en cas d'égalité, pour ne pas
-    choisir une personne au premier plan qui la masque). Sans personne : inchangée.
+    choisir une personne au premier plan qui la masque).
+
+    Sans personne, la violation est rattachée au chariot (`forklift`) qui la contient :
+    c'est son conducteur, souvent mal détecté comme `Person`, alors que le chariot est
+    suivi de façon très stable (cas réel : vidéo 13762706, conducteur en mouvement).
+    Sans personne ni chariot : inchangée.
     """
-    persons = [p for p in dets if p.cls == "Person" and p.track_id is not None]
+    # porteurs par ordre de priorité : la personne, puis le chariot (conducteur)
+    carriers = [[c for c in dets if c.cls == cls and c.track_id is not None]
+                for cls in ("Person", "forklift")]
     out = []
     for d in dets:
-        if d.cls not in PPE_VIOLATIONS or not persons:
-            out.append(d)
-            continue
-        positive = WORN_BY_ONE.get(d.cls)              # ex. no_vest -> vest
-        best, best_key = None, None
-        for p in persons:
-            ratio = containment(d.xyxy, p.xyxy)
-            if ratio < min_containment:
-                continue
-            # cohérence : pas de no_vest rattaché à une personne qui porte un gilet détecté
-            # (cas réel : la boîte d'une personne non détectée tombait dans celle d'un voisin)
-            if positive and any(o.cls == positive and containment(o.xyxy, p.xyxy) >= min_containment
-                                for o in dets):
-                continue
-            px1, py1, px2, py2 = p.xyxy
-            key = (ratio, -(px2 - px1) * (py2 - py1))    # plus contenue, puis plus petite
-            if best_key is None or key > best_key:
-                best, best_key = p, key
+        best = None
+        if d.cls in PPE_VIOLATIONS:
+            for group in carriers:
+                best = _best_carrier(d, group, dets, min_containment)
+                if best is not None:
+                    break
         if best is None:
             out.append(d)
         else:
             out.append(Detection(track_id=best.track_id, cls=d.cls, conf=d.conf, xyxy=best.xyxy,
-                                 meta={**(d.meta or {}), "violation_bbox": [round(v, 1) for v in d.xyxy]}))
+                                 meta={**(d.meta or {}), "porteur": best.cls,
+                                       "violation_bbox": [round(v, 1) for v in d.xyxy]}))
     return out
+
+
+def _best_carrier(d: Detection, carriers: list[Detection], dets: list[Detection],
+                  min_containment: float) -> Detection | None:
+    """Porteur (personne ou chariot) qui contient le mieux la violation `d`, ou None."""
+    positive = WORN_BY_ONE.get(d.cls)                  # ex. no_vest -> vest
+    best, best_key = None, None
+    for c in carriers:
+        ratio = containment(d.xyxy, c.xyxy)
+        if ratio < min_containment:
+            continue
+        # cohérence : pas de no_vest rattaché à un porteur dans lequel un gilet est détecté
+        # (cas réel : la boîte d'une personne non détectée tombait dans celle d'un voisin)
+        if positive and any(o.cls == positive and containment(o.xyxy, c.xyxy) >= min_containment
+                            for o in dets):
+            continue
+        cx1, cy1, cx2, cy2 = c.xyxy
+        key = (ratio, -(cx2 - cx1) * (cy2 - cy1))        # plus contenue, puis plus petite
+        if best_key is None or key > best_key:
+            best, best_key = c, key
+    return best
+
+
+def tracker_config(cfg: dict, fps: float, out_dir: Path) -> str:
+    """Fichier de config ByteTrack dont la mémoire (`track_buffer`, en images) correspond
+    à `tracker_buffer_s` secondes pour cette vidéo. Sans ce réglage : tracker d'origine."""
+    tracker = cfg.get("tracker", "bytetrack.yaml")
+    if "tracker_buffer_s" not in cfg:
+        return tracker
+    from ultralytics.utils import YAML
+    from ultralytics.utils.checks import check_yaml
+    params = YAML.load(check_yaml(tracker))
+    params["track_buffer"] = max(1, round(cfg["tracker_buffer_s"] * fps))
+    path = out_dir / f"bytetrack_{params['track_buffer']}img.yaml"
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    return str(path)
 
 
 def load_model(model_uri: str):
@@ -182,11 +234,11 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
 
     # stream=True : un générateur, la vidéo n'est jamais chargée entièrement en mémoire
     for result in model.track(source=str(video), stream=True, persist=True,
-                              tracker=cfg.get("tracker", "bytetrack.yaml"),
+                              tracker=tracker_config(cfg, fps, out_dir),
                               conf=min_conf(cfg), imgsz=cfg.get("imgsz", 640),
                               device=cfg.get("device", 0), verbose=False):
         raw = to_detections(result)                 # toutes les détections (>= seuil minimal)
-        dets = filter_detections(raw, class_conf, default_conf)
+        dets = resolve_conflicts(filter_detections(raw, class_conf, default_conf))
         # règles spatiales : violations virtuelles, confirmées comme les EPI
         shape = result.orig_img.shape
         rule_hits = zone_intrusions(dets, zones, shape) + forklift_proximity(dets, shape, **prox_cfg)

@@ -76,3 +76,22 @@ def test_evenement_json():
     assert data["type"] == "ppe_violation" and data["camera_id"] == "cam-test"
     assert data["severity"] == "moyenne" and data["snapshot"] is None
     assert set(data) >= {"event_id", "timestamp", "bbox", "conf", "track_id"}
+
+
+def test_alerte_suit_la_personne_qui_se_deplace_malgre_les_changements_d_id():
+    # cas réel (conducteur, vidéo 13762706) : la personne avance de 15 px par image et
+    # change d'ID toutes les 10 images ; une petite boîte de tête puis une grande boîte
+    c, events = ViolationConfirmer(), []
+    for i in range(80):
+        x = 100 + 15 * i
+        tid = 1 + i // 10
+        box = (x, 100, x + 40, 140) if i < 40 else (x - 30, 90, x + 70, 400)
+        events += c.update(i / 10, [det(tid=tid, box=box)])
+    assert len(events) == 1
+
+
+def test_petite_boite_dans_grande_boite_meme_personne():
+    c = ViolationConfirmer()
+    feed(c, [[det(tid=1, box=(100, 100, 300, 600))]] * 10)            # alerte sur la personne
+    later = [[det(tid=2, box=(180, 110, 220, 150))]] * 10              # tête seule, autre ID
+    assert [e for i, f in enumerate(later) for e in c.update(1 + i / 10, f)] == []
