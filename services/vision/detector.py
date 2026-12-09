@@ -14,6 +14,9 @@ Brique 2c : chaque événement reçoit une capture aux têtes pixelisées
 
 Brique 2d : intrusions en zone interdite (configs/zones.json) et proximité
 piéton-chariot (rules.py), confirmées comme les violations d'EPI.
+
+Brique 2e : chaque violation d'EPI est rattachée à la personne suivie qui la
+contient (`attach_to_person`) : une alerte par personne et par type de violation.
 """
 import argparse
 import sys
@@ -58,6 +61,57 @@ def filter_detections(dets: list[Detection], class_conf: dict[str, float],
                       default_conf: float) -> list[Detection]:
     """Garde une détection si sa confiance atteint le seuil de sa classe."""
     return [d for d in dets if d.conf >= class_conf.get(d.cls, default_conf)]
+
+
+# Équipements uniques : une personne ne peut pas à la fois porter et ne pas porter.
+# (gants et chaussures exclus : un gant mis et l'autre non est un cas réel.)
+WORN_BY_ONE = {"no_helmet": "helmet", "no_vest": "vest", "no_goggle": "goggles"}
+
+
+def containment(inner, outer) -> float:
+    """Part de la boîte `inner` contenue dans la boîte `outer` (0 à 1)."""
+    x1, y1, x2, y2 = inner
+    ox1, oy1, ox2, oy2 = outer
+    inter = max(0.0, min(x2, ox2) - max(x1, ox1)) * max(0.0, min(y2, oy2) - max(y1, oy1))
+    return inter / max((x2 - x1) * (y2 - y1), 1e-6)
+
+
+def attach_to_person(dets: list[Detection], min_containment: float = 0.5) -> list[Detection]:
+    """Rattache chaque violation d'EPI à la personne suivie qui la contient (brique 2e).
+
+    Les petites boîtes de violation (no_helmet...) changent souvent d'identifiant
+    ByteTrack ; le suivi des boîtes `Person` est bien plus stable. La violation prend
+    donc l'identifiant et la boîte de la personne qui contient au moins
+    `min_containment` de sa surface (la plus petite en cas d'égalité, pour ne pas
+    choisir une personne au premier plan qui la masque). Sans personne : inchangée.
+    """
+    persons = [p for p in dets if p.cls == "Person" and p.track_id is not None]
+    out = []
+    for d in dets:
+        if d.cls not in PPE_VIOLATIONS or not persons:
+            out.append(d)
+            continue
+        positive = WORN_BY_ONE.get(d.cls)              # ex. no_vest -> vest
+        best, best_key = None, None
+        for p in persons:
+            ratio = containment(d.xyxy, p.xyxy)
+            if ratio < min_containment:
+                continue
+            # cohérence : pas de no_vest rattaché à une personne qui porte un gilet détecté
+            # (cas réel : la boîte d'une personne non détectée tombait dans celle d'un voisin)
+            if positive and any(o.cls == positive and containment(o.xyxy, p.xyxy) >= min_containment
+                                for o in dets):
+                continue
+            px1, py1, px2, py2 = p.xyxy
+            key = (ratio, -(px2 - px1) * (py2 - py1))    # plus contenue, puis plus petite
+            if best_key is None or key > best_key:
+                best, best_key = p, key
+        if best is None:
+            out.append(d)
+        else:
+            out.append(Detection(track_id=best.track_id, cls=d.cls, conf=d.conf, xyxy=best.xyxy,
+                                 meta={**(d.meta or {}), "violation_bbox": [round(v, 1) for v in d.xyxy]}))
+    return out
 
 
 def load_model(model_uri: str):
@@ -122,6 +176,8 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
     events_path = out_dir / f"{Path(video).stem}_events.jsonl"
     events_file = open(events_path, "w", encoding="utf-8")
     n_frames, per_class, violation_tracks, n_events = 0, Counter(), set(), Counter()
+    person_tracks: set[int] = set()
+    assoc_cfg = cfg.get("association", {})
     t0 = time.perf_counter()
 
     # stream=True : un générateur, la vidéo n'est jamais chargée entièrement en mémoire
@@ -134,8 +190,10 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
         # règles spatiales : violations virtuelles, confirmées comme les EPI
         shape = result.orig_img.shape
         rule_hits = zone_intrusions(dets, zones, shape) + forklift_proximity(dets, shape, **prox_cfg)
+        # violations d'EPI rattachées à la personne suivie (identifiant stable)
+        attached = attach_to_person(dets, assoc_cfg.get("min_containment", 0.5))
         # instant de l'image dans la vidéo (en direct, on utiliserait l'horloge)
-        for ev in confirmer.update(n_frames / fps, dets + rule_hits):
+        for ev in confirmer.update(n_frames / fps, attached + rule_hits):
             # vie privée : on floute à partir de TOUTES les détections (mieux vaut trop flouter)
             ev.snapshot = save_snapshot(result.orig_img, raw, ev, out_dir / "snapshots")
             events_file.write(ev.to_json() + "\n")
@@ -144,8 +202,10 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
                   f"id={ev.track_id}  conf={ev.conf}")
         n_frames += 1
         per_class.update(d.cls for d in dets + rule_hits)
+        # identifiants bruts des violations (avant rattachement), pour mesurer le gain de la 2e
         violation_tracks.update((d.cls, d.track_id) for d in dets + rule_hits
                                 if d.is_violation and d.track_id is not None)
+        person_tracks.update(d.track_id for d in dets if d.cls == "Person" and d.track_id is not None)
 
         if save or show:
             frame = draw(anonymize(result.orig_img, raw), dets + rule_hits)   # vidéo annotée floutée
@@ -175,6 +235,7 @@ def run(video: str | Path, cfg: dict, save: bool = False, show: bool = False) ->
         "fps": n_frames / elapsed if elapsed else 0.0,
         "detections_par_classe": dict(per_class.most_common()),
         "violations_suivies": dict(Counter(cls for cls, _ in violation_tracks)),
+        "personnes_suivies": len(person_tracks),
         "evenements": dict(n_events),
         "fichier_evenements": str(events_path),
         "sortie": str(out_path) if save else None,

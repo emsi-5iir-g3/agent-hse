@@ -27,6 +27,10 @@ confirmation:
   cooldown_s: 30     # pas de nouvelle alerte pour la même personne pendant 30 s
   dedup_iou: 0.3     # recouvrement minimal pour reconnaître la même personne après un changement d'ID
 
+# Rattachement des violations d'EPI à la personne suivie (brique 2e)
+association:
+  min_containment: 0.5   # part minimale de la boîte de violation contenue dans la boîte Person
+
 # Zones interdites (brique 2d) : polygones relatifs par caméra
 zones_file: configs/zones.json
 
